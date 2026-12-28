@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+<defs>
+<linearGradient id="bg" x2="0" y2="1"><stop stop-color="#FFCB52"/><stop offset="1" stop-color="#F59A23"/></linearGradient>
+<linearGradient id="fold" x1="150" y1="150" x2="182" y2="182" gradientUnits="userSpaceOnUse"><stop stop-color="#F0C36A"/><stop offset="1" stop-color="#FFE9BC"/></linearGradient>
+<filter id="s" x="-20%" y="-20%" width="140%" height="140%"><feGaussianBlur stdDeviation="6"/></filter>
+</defs>
+<rect width="256" height="256" rx="56" fill="url(#bg)"/>
+<path filter="url(#s)" fill="#8A4B00" fill-opacity=".35" d="M62 66H194V160L160 204H62Z"/>
+<path fill="#fff" d="M70 58H186A8 8 0 0 1 194 66V152L152 194H70A8 8 0 0 1 62 186V66A8 8 0 0 1 70 58Z"/>
+<path fill="url(#fold)" d="M194 152H162A10 10 0 0 0 152 162V194Z"/>
+<path fill="none" stroke="#F59A23" stroke-width="11" stroke-linecap="round" stroke-linejoin="round" d="M84 95L93 104L109 86M84 137L93 146L109 128"/>
+<path fill="none" stroke="#E9B768" stroke-width="11" stroke-linecap="round" d="M128 96H170M128 138H152"/>
+</svg>
