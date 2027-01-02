@@ -8,7 +8,7 @@ const fail = m => { throw new Error(m); };
 const ok = (c, m) => { if (!c) fail(m); };
 function rng(seed) { return () => { seed = seed + 0x6D2B79F5 | 0; let t = Math.imul(seed ^ seed >>> 15, 1 | seed); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
 
-function start({ store = {}, lang = 'zh', dark = false, settings = {} } = {}) {
+function start({ store = {}, lang = 'zh', dark = false, settings = {}, prefill = false } = {}) {
   const w = { now: 1e12, timers: new Map(), on: {}, layers: new Map(), panel: [], menu: [], bar: null, opens: 0, errors: [], store: structuredClone(store), most: 0, puts: 0, draws: 0, sets: 0 };
   let seq = 0;
   const check = v => {
@@ -39,6 +39,7 @@ function start({ store = {}, lang = 'zh', dark = false, settings = {} } = {}) {
     on: (k, f) => { (w.on[k] ??= []).push(f); },
     storage: { get: (k, d) => k in w.store ? structuredClone(w.store[k]) : d, set: (k, v) => { w.sets++; w.store[k] = JSON.parse(JSON.stringify(v)); ok(JSON.stringify(w.store).length < 1 << 20, '存档超过 1 MB'); } },
   };
+  if (prefill) desk.panel.supportsPrefill = true;
   const time = class extends Date { static now() { return w.now; } };
   const c = vm.createContext({ desk, Date: time, console: { log() {}, error: e => w.errors.push(e), warn() {} }, setTimeout: (f, ms) => { w.timers.set(++seq, { f, at: w.now + Math.max(1, ms) }); return seq; }, clearTimeout: id => w.timers.delete(id) });
   vm.runInContext(code + '\n;globalThis.inner = { wrap, span, read, glyphs, st, at, layout, find };', c);
@@ -130,6 +131,112 @@ for (const bad of [null, 5, 'x', { notes: 3 }, { notes: [null, 1, {}, { id: 'a' 
   for (const a of ['undo', 'new', 'drop', 'edit:abc', 'line:99', 'tick', 'tab', 'color', '']) w.act(a, '');
 }
 
+// 小屏幕上临时错开的便签，在删除和撤销时都应和重载后处于相同位置。
+{
+  const notes = [1, 2].map(id => ({ id, x: 1500, y: 180, lines: [{ t: String(id) }] }));
+  const w = start({ store: { state: { notes } } });
+  const small = { ...SPACE, w: 800, h: 600 };
+  w.emit('space', small);
+  const initial = w.layers.get('note2').x;
+  w.act('drop:1');
+  const reload = start({ store: w.store });
+  reload.emit('space', small);
+  ok(w.layers.get('note2').x !== initial && w.layers.get('note2').x === reload.layers.get('note2').x, '删除后没有重新避让');
+  w.act('undo');
+  ok(w.layers.get('note2').x === initial, '撤销删除后便签重叠');
+}
+
+// ---------- 修改一行中的一段 ----------
+function editor(prefill = false, lang = 'zh') {
+  const w = start({ prefill, lang, store: { state: { notes: [] } } });
+  w.emit('space', SPACE);
+  w.emit('show');
+  const byAct = act => w.panel.find(e => e.act === act);
+  const pick = i => w.act('pickChar', `${16 + i % 12 * 24},${12 + Math.floor(i / 12) * 24}`);
+  return { w, byAct, pick, act: w.act, input: () => byAct('put'), line: i => w.inner.st.notes[0].lines[i] };
+}
+{
+  const { w, act, input, byAct, line } = editor(true);
+  act('put', '[x] 明天上午九点开会');
+  act('put', '# 日程');
+  ok(!input().edit_id, '新增行不应预填');
+  act('line:0');
+  ok(input().prefill === '明天上午九点开会' && input().edit_id === '1:0' && input().esc_act === 'cancelEdit', '选中待办应带入原文');
+  ok(!byAct('pickChar'), '新版无需选字区');
+  w.emit('theme', { dark: true });
+  ok(input().edit_id === '1:0', '重绘改变了编辑目标');
+  act('put', '明天上午十点开会');
+  ok(line(0).t === '明天上午十点开会' && line(0).k === 1 && line(0).d && !input().edit_id, '保存丢失待办状态');
+  act('line:1');
+  ok(input().prefill === '日程' && input().edit_id === '1:1', '换行编辑');
+  for (const mode of ['接在后面', '插到下面']) {
+    act('mode', mode);
+    ok(!input().edit_id && !input().prefill && !input().esc_act, '追加或插入误带原文');
+  }
+  act('mode', '替换');
+  act(input().esc_act);
+  ok(!input().edit_id && line(1).t === '日程', '取消修改不应写入');
+  act('line:0'); act('put', line(0).t); act('undo');
+  ok(line(0).t === '明天上午九点开会', '原样提交挤掉了撤销记录');
+  act('line:1'); act('put', '- 会议');
+  ok(line(1).k === 2 && line(1).t === '- 会议', '标题被重新识别成待办');
+  act('new'); act('put', '另一张'); act('line:0');
+  ok(input().edit_id === '2:0' && input().prefill === '另一张', '不同便签用了相同编辑标识');
+  w.emit('hide'); w.emit('show');
+  ok(!input().prefill, '重开面板仍在替换');
+}
+{
+  const { w, act, pick, input, byAct, line } = editor();
+  act('put', '[x] 明天上午九点开会'); act('line:0');
+  ok(!input().prefill && byAct('pickChar') && !byAct('line:0'), '旧版没有进入选字页');
+  pick(4);
+  ok(byAct('cutChars') && byAct('pickChar').draw.some(s => s.includes('#2466C5')), '没有标记选区');
+  w.emit('theme', { dark: true }); act('put', '十');
+  ok(line(0).t === '明天上午十点开会' && line(0).k === 1 && line(0).d, '点字替换或待办状态出错');
+  act('undo');
+  ok(line(0).t === '明天上午九点开会' && line(0).d, '撤销丢失待办状态');
+  act('line:0'); pick(5); pick(2); act('put', '下午两点');
+  ok(line(0).t === '明天下午两点开会', '反向选区');
+  act('line:0'); pick(0); pick(1); act('cutChars');
+  ok(line(0).t === '下午两点开会', '删除选区');
+  act('line:0'); pick(0); act('clearChars');
+  ok(!byAct('cutChars'), '取消选中后仍可删除选区');
+  act('pickChar', '295,5'); act('pickChar', 'abc'); act('pickChar', '16,300');
+  ok(!byAct('cutChars'), '范围外点击');
+  act('cancelEdit');
+  ok(byAct('line:0') && line(0).t === '下午两点开会', '未取消编辑');
+  act('put', '# A 👍🏽👨‍👩‍👧 é🇨🇳 Z'); act('line:1');
+  ok(byAct('pickChar').draw.some(x => x.endsWith(' ·')), '未显示空格');
+  pick(2); pick(3); act('put', '🙂');
+  ok(line(1).t === 'A 🙂 é🇨🇳 Z' && line(1).k === 2, '拆开了 emoji 或丢了标题');
+  act('line:1'); pick(3); pick(5); act('cutChars');
+  ok(line(1).t === 'A 🙂 Z', '删除组合字符及空格');
+  act('line:1'); pick(0); act('mode', '接在后面'); act('put', 'end');
+  ok(line(1).t === 'A 🙂 Z end', '切换模式仍沿用选区');
+}
+{
+  const { act, pick, byAct, line } = editor(false, 'en');
+  for (let i = 0; i < 39; i++) act('put', String(i));
+  const long = '0123456789'.repeat(20);
+  act('put', long); act('line:39');
+  ok(byAct('pickChar').draw.length <= 100 && !byAct('line:0'), '长列表仍挤占选字区');
+  pick(47);
+  for (let i = 0; i < 4; i++) act('nextChars');
+  pick(7); act('put', 'X');
+  ok(line(39).t === long.slice(0, 47) + 'X', '翻页选到最后一个字');
+  act('undo'); act('line:39'); pick(0); act('put', 'XX');
+  ok(line(39).t === long && byAct('pickChar'), '达到行数限制时修改了原文或丢失选区');
+  act('put', 'Y');
+  ok(line(39).t === 'Y' + long.slice(1), '超长后重新提交');
+}
+for (const prefill of [true, false]) {
+  const { act, line } = editor(prefill);
+  act('put', '文字'); act('line:0'); act('put', '# 标题');
+  ok(line(0).k === 2 && line(0).t === '标题', '普通行仍应识别新输入的标题标记');
+  act('put', '# - 文字'); act('line:1'); act('as:0'); act('put', '- 更改');
+  ok(line(1).k === 0 && line(1).t === '- 更改', '原文的标记被二次解析');
+}
+
 // ---------- 全屏、省电时不动 ----------
 for (const k of ['full', 'saver', 'idle']) {
   const w = start(); w.emit('space', { ...SPACE, [k]: true });
@@ -141,7 +248,7 @@ for (const k of ['full', 'saver', 'idle']) {
 const rounds = Number(process.argv[2]) || 40;
 let steps = 0, slow = 0;
 for (let seed = 1; seed <= rounds; seed++) {
-  const r = rng(seed), any = a => a[r() * a.length | 0], w = start({ lang: any(['zh', 'en']), dark: r() < 0.5 });
+  const r = rng(seed), any = a => a[r() * a.length | 0], w = start({ lang: any(['zh', 'en']), dark: r() < 0.5, prefill: seed % 2 === 0 });
   let s = SPACE, held = null;
   w.emit('space', s);
   for (let i = 0; i < 1500; i++, steps++) {

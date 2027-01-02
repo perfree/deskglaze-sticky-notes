@@ -115,6 +115,8 @@ function wrap(text, room) {
 
 let screen = null, shown = false, tip = '';
 let line_ = -1, mode = 0;          // 面板里选中的那一行；写的字怎么放：0 替换 1 接在后面 2 插到下面
+const prefill = desk.panel.supportsPrefill === true;
+let picker = null;                // 旧版输入框不能预填，选字只在当前行编辑期间有效
 const at = new Map();              // 现在显示在哪（纸的左上角）；存档里的是主人放的地方，屏幕变小时两者不同
 const laid = new Map();            // 换行的结果，内容和字号没变就不重算
 const top = new Map();             // 太长的便签滚到第几行
@@ -308,6 +310,8 @@ function remove(n) {
   st.notes.splice(i, 1);
   gone(n.id);
   if (st.sel === n.id) { st.sel = 0; pick((st.notes[i] ?? st.notes[i - 1])?.id ?? 0); line_ = -1; }
+  // 小屏幕上后面的便签可能为它让过位置，立即按新顺序重新避让，保持和重载一致。
+  st.notes.slice(i).forEach(put);
   save();
 }
 function undo() {
@@ -323,6 +327,7 @@ function undo() {
   hide(false);
   changed(n);
   pick(n.id);
+  if (u.del) st.notes.slice(st.notes.indexOf(n) + 1).forEach(put);
 }
 function tick(n, i) {
   const l = n.lines[i];
@@ -350,18 +355,29 @@ function split(l) {
   if (t) out.push({ ...l, t });
   return out;
 }
-function write(text) {
+function write(text, erase = false) {
   text = text.trim();
-  if (!text) return;
+  if (!text && !erase) return;
   let n = find(st.sel);
   if (!n && !(n = create())) return;
-  const old = n.lines[line_], v = read(text, old ? old.k : st.todo ? TODO : TEXT), before = n.lines;
+  const old = n.lines[line_], before = n.lines;
+  const partial = picker && picker.line === old && picker.start >= 0 && mode === 0;
+  if (erase && !partial) return;
   const put = (from, cut, add) => [...before.slice(0, from), ...add, ...before.slice(from + cut)];
   let next, sel = -1;
-  if (!old) next = [...before, ...split(v)];
-  else if (mode === 0) next = put(line_, 1, split({ ...v, d: v.d || (v.k === old.k ? old.d : 0) }));
-  else {
-    const more = split(mode === 1 ? { ...old, t: old.t + (latin(old.t.slice(-1)) && latin(text[0]) ? ' ' : '') + text } : v);
+  if (!old) next = [...before, ...split(read(text, st.todo ? TODO : TEXT))];
+  else if (mode === 0) {
+    if (partial) {
+      const { chars, start, end } = picker;
+      text = chars.slice(0, start).join('') + text + chars.slice(end + 1).join('');
+    }
+    // 只在普通行新加了标记时转换类型。选区内容、标题和待办中的标记都是正文。
+    const v = !partial && old.k === TEXT && read(old.t, TEXT).k === TEXT
+      ? read(text, TEXT) : { ...old, t: text };
+    if (v.t === old.t && v.k === old.k) { line_ = -1; return; }
+    next = put(line_, 1, v.t.trim() ? split(v) : []);
+  } else {
+    const more = split(mode === 1 ? { ...old, t: old.t + (latin(old.t.slice(-1)) && latin(text[0]) ? ' ' : '') + text } : read(text, old.k));
     next = mode === 1 ? put(line_, 1, more) : put(line_ + 1, 0, more);
     // 接着写、接着插都不用再点一次
     sel = line_ + more.length - (mode === 1 ? 1 : 0);
@@ -404,8 +420,57 @@ const sizes = () => [T('小', 'Small'), T('中', 'Medium'), T('大', 'Large')];
 const btn = (text, act, check) => ({ tag: 'button', text, act, ...(check ? { check: true } : {}) });
 const undoText = () => trash[trash.length - 1]?.del ? T('撤销删除', 'Undo delete') : T('撤销修改', 'Undo edit');
 
+// 每格对应一个可见字符。点击首尾两格选中一段，第三次点击重新开始，可跨页或反向选。
+const COLS = 12, CELL = 24, PAGE = COLS * 4;
+function pickChar(x, y) {
+  const col = Math.floor((x - 4) / CELL), row = Math.floor(y / CELL);
+  const i = picker.page * PAGE + row * COLS + col;
+  if (!(col >= 0 && col < COLS && row >= 0 && row < 4 && i < picker.chars.length)) return;
+  if (picker.start < 0 || picker.start !== picker.end) picker.start = picker.end = i;
+  else if (i === picker.start) picker.start = picker.end = -1;
+  else [picker.start, picker.end] = [Math.min(i, picker.start), Math.max(i, picker.start)];
+}
+function charGrid() {
+  const { chars, page, start, end } = picker;
+  const offset = page * PAGE, visible = chars.slice(offset, offset + PAGE), draw = [];
+  visible.forEach((g, i) => {
+    const x = 4 + i % COLS * CELL, y = Math.floor(i / COLS) * CELL;
+    const on = offset + i >= start && offset + i <= end;
+    draw.push(`rect ${x + 1} ${y + 1} 22 22 5 ${on ? '#2466C5' : 'track'}`,
+      `text ${x} ${y} 24 24 13 c ${on ? '#FFFFFF' : g.trim() ? 'fg' : 'fg2'} ${g.trim() || '·'}`);
+  });
+  return { tag: 'canvas', act: 'pickChar', w: 296, size: Math.ceil(visible.length / COLS) * CELL, draw };
+}
+function lineButtons(v, l) {
+  v.push(l.k === TODO ? btn(l.d ? T('没完成', 'Not done') : T('完成', 'Done'), 'tick', !l.d) : btn(T('变待办', 'To-do'), 'as:1'),
+    btn(T('上移', 'Up'), 'up'), btn(T('下移', 'Down'), 'down'), btn(T('删除整行', 'Delete line'), 'cut'));
+  if (l.k !== TEXT) v.push(btn(T('变回普通文字', 'Make it plain text'), 'as:0'));
+}
+// 旧主程序不能让输入框自动滚入视野。选行后把长列表收成一页，末行也能就地编辑。
+function editPage(cur, input, select) {
+  const v = [{ tag: 'title', text: T(`编辑第 ${line_ + 1} 行`, `Edit line ${line_ + 1}`), right: T('取消编辑', 'Cancel edit'), act: 'cancelEdit' }, select];
+  if (tip) v.push({ tag: 'text', text: tip, color: '#FF9F0A' });
+  if (picker) {
+    const { start, end, page, chars } = picker, pages = Math.ceil(chars.length / PAGE);
+    const mark = pages > 1 ? `  ${page + 1} / ${pages}` : '';
+    v.push({ tag: 'text', text: T('点一个字，或依次点首尾选一段', 'Pick a character or the two ends of a range') + mark, dim: true, size: 11.5 }, charGrid());
+    if (pages > 1) v.push(btn(T('上一页', 'Prev'), 'prevChars'), btn(T('下一页', 'Next'), 'nextChars'));
+    if (start >= 0) {
+      input.text = T(`输入新内容，回车替换选中的 ${end - start + 1} 个字`, 'Type and press Enter to replace selection');
+      v.push(btn(T('取消选中', 'Deselect'), 'clearChars'), btn(T('删除选中', 'Delete'), 'cutChars'));
+    }
+  } else v.push({ tag: 'text', text: cur.t });
+  v.push(input, { tag: 'gap' });
+  lineButtons(v, cur);
+  if (trash.length) v.push(btn(undoText(), 'undo'));
+  return v;
+}
+
 function panel() {
-  const n = find(st.sel), v = [{ tag: 'title', text: T('桌面便签', 'Sticky notes'), right: `${st.notes.length} / ${MOST}` }, tabs()];
+  const n = find(st.sel), cur = n?.lines[line_];
+  if (!cur || mode !== 0 || prefill) picker = null;
+  else if (picker?.line !== cur) picker = { line: cur, chars: glyphs(cur.t), start: -1, end: -1, page: 0 };
+  const v = [{ tag: 'title', text: T('桌面便签', 'Sticky notes'), right: `${st.notes.length} / ${MOST}` }, tabs()];
   if (tip) v.push({ tag: 'text', text: tip, color: '#FF9F0A' });
   else if (st.notes.length >= MOST) v.push({ tag: 'text', text: FULL(), dim: true, size: 11.5 });
   if (st.hidden) v.push({ tag: 'row', text: T('便签都藏起来了', 'Notes are hidden'), right: T('显示', 'Show'), icon: 'E7B3', act: 'show' });
@@ -415,18 +480,19 @@ function panel() {
     if (trash.length) v.push(btn(undoText(), 'undo'));
     return v;
   }
-  const cur = n.lines[line_];
   const hint = !cur ? st.todo ? T('写一件待办，回车添加', 'Add a to-do, press Enter') : T('写一行，回车添加；「- 」开头是待办', 'Add a line; start with "- " for a to-do')
     : [T('写新的内容，回车换掉这一行', 'Type the new line, press Enter'), T('接着写，回车加到这一行后面', 'Type more, Enter adds it to the line'), T('写一行，回车插到这一行下面', 'Type a line to insert below')][mode];
-  v.push({ tag: 'input', text: hint, act: 'put', icon: 'E70F' });
-  v.push(cur ? { tag: 'select', options: modes(), value: modes()[mode], act: 'mode' } : { tag: 'select', options: kinds(), value: kinds()[st.todo ? 1 : 0], act: 'kind' });
+  const input = { tag: 'input', text: hint, act: 'put', icon: 'E70F' };
+  const select = cur ? { tag: 'select', options: modes(), value: modes()[mode], act: 'mode' } : { tag: 'select', options: kinds(), value: kinds()[st.todo ? 1 : 0], act: 'kind' };
+  if (cur && !prefill) return editPage(cur, input, select);
+  if (cur && mode === 0) Object.assign(input, { prefill: cur.t, edit_id: `${n.id}:${line_}`, esc_act: 'cancelEdit' });
+  v.push(input, select);
   if (n.lines.length) v.push({ tag: 'title', text: T('内容', 'Lines'), right: cur ? T('再点一下取消选择', 'Click again to deselect') : T('点一行来改', 'Click a line to edit') });
   n.lines.forEach((l, i) => {
     const on = i === line_;
     v.push({ tag: 'row', text: l.t, act: `line:${i}`, ...(l.k === TODO ? { check: !!l.d } : {}), ...(l.k === TITLE ? { bold: true } : {}), ...(l.d ? { dim: true } : {}), ...(on ? { bold: true, right: '✎' } : {}) });
     if (!on) return;
-    v.push(l.k === TODO ? btn(l.d ? T('没完成', 'Not done') : T('完成', 'Done'), 'tick', !l.d) : btn(T('变待办', 'To-do'), 'as:1'), btn(T('上移', 'Up'), 'up'), btn(T('下移', 'Down'), 'down'), btn(T('删除', 'Delete'), 'cut'));
-    if (l.k !== TEXT) v.push(btn(T('变回普通文字', 'Make it plain text'), 'as:0'));
+    lineButtons(v, l);
     if (i < n.lines.length - 1) v.push({ tag: 'line' });
   });
   v.push({ tag: 'title', text: T('这张便签', 'This note') }, swatches(n), { tag: 'select', options: sizes(), value: sizes()[n.s], act: 'wide' });
@@ -473,6 +539,14 @@ desk.on('act', ({ act, text = '' }) => {
   if (what === 'show') hide(false);
   if (what === 'kind') { st.todo = text === kinds()[1]; save(); }
   if (what === 'mode') mode = Math.max(0, modes().indexOf(text));
+  if (what === 'cancelEdit') { line_ = -1; mode = 0; }
+  if (picker && picker.line === cur) {
+    if (what === 'pickChar') pickChar(...xy());
+    if (what === 'clearChars') picker.start = picker.end = -1;
+    if (what === 'cutChars') write('', true);
+    if (what === 'prevChars' && picker.page > 0) picker.page--;
+    if (what === 'nextChars' && (picker.page + 1) * PAGE < picker.chars.length) picker.page++;
+  }
   if (what === 'tab') {
     const [x, y] = xy(), i = clamp(Math.floor(x / STEP), 0, 7) + (y > 42 ? 8 : 0);
     if (st.notes[i]) pick(st.notes[i].id); else if (i === st.notes.length) create();
